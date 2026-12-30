@@ -1,0 +1,13 @@
+strands-agents[openai]==1.71.0
+cognee==1.6.21
+s3fs==2026.9.0
+aiobotocore==3.11.0
+boto3==1.44.23
+lancedb
+ladybugdb
+fastapi
+uvicorn[standard]
+pydantic-settings
+python-dotenv
+python-multipart
+filelock

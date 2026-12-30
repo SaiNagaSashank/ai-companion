@@ -1,0 +1,13 @@
+.venv/
+node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+/data/
+/storage/
+/tools/
+/frontend/vite.config.js
