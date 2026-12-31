@@ -34,6 +34,10 @@ def _key(user_id: str, session_id: str) -> str:
     return f"users/{UUID(user_id)}/conversations/{UUID(session_id)}.json"
 
 
+def is_agent_failure(text: str) -> bool:
+    return text.lstrip().startswith("[ERROR: Agent failed (") and "API failed (" in text
+
+
 def _read(key: str) -> dict[str, Any] | None:
     try:
         response = get_s3_client().get_object(Bucket=get_bucket(), Key=key)
@@ -52,6 +56,9 @@ def _read(key: str) -> dict[str, Any] | None:
             record["title"] = mask_chat_secrets(record["title"])
     for message in record.get("messages", []):
         message["text"] = mask_chat_secrets(message["text"])
+        if message["role"] == "assistant" and is_agent_failure(message["text"]):
+            message["text"] = "The companion could not complete this reply."
+            message["failed"] = True
         if message.get("attachments"):
             message["attachments"] = [mask_chat_secrets(name) for name in message["attachments"]]
     return record

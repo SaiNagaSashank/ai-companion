@@ -9,9 +9,8 @@ Follow the [startup steps](../README.md) and sign in to the local workspace.
   to permanent memory in the background and retries failed writes automatically.
   Use the options beside a saved chat to rename or delete it, or edit a message.
   Saving a message edit replaces the conversation from that message onward and
-  generates a new reply. Deleting a chat clears its session memory and any
-  permanent memories linked to its turns. Older unlinked notes can be deleted
-  individually in Memory.
+  generates a new reply. Deleting a chat removes it from history and keeps
+  saved memories. Permanent entries can be deleted individually in Memory.
 - **Memory** groups recent turns by chat and lists episodic recaps, events, semantic facts,
   procedural routines, and general notes. You can delete individual permanent
   memories here. The count beside the composer estimates tokens in

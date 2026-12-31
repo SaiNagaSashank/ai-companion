@@ -1,5 +1,6 @@
 """Regression checks for the reduced workspace and its storage boundaries."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import BytesIO
@@ -16,7 +17,7 @@ from fastapi import UploadFile
 from fastapi.testclient import TestClient
 from strands.types.exceptions import MaxTokensReachedException
 
-from app import agent, cognee_service, main
+from app import agent, cognee_service, cognee_tools, main
 from app.memory import automatic, common, conversation, overview, personalization, recaps
 from app.routers import sources_router
 from app.services import ingestion
@@ -76,6 +77,27 @@ class DocumentSecurityAndValidationTests(unittest.TestCase):
         self.assertNotEqual(compute_sha256(b"cognee"), compute_sha256(b"cognee2"))
 
 
+class RecallTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_recall_times_out_and_later_tools_share_the_deadline(self):
+        started = asyncio.Event()
+
+        async def slow_lookup():
+            started.set()
+            await asyncio.Future()
+
+        token = cognee_tools.recall_deadline.set(cognee_tools.monotonic() + 0.05)
+        try:
+            result = await cognee_tools.retrieve_context(slow_lookup)
+            self.assertTrue(started.is_set())
+            self.assertEqual(json.loads(result)["status"], "temporarily_unavailable")
+            next_lookup = AsyncMock()
+            result = await cognee_tools.retrieve_context(next_lookup)
+            self.assertEqual(json.loads(result)["status"], "temporarily_unavailable")
+            next_lookup.assert_not_awaited()
+        finally:
+            cognee_tools.recall_deadline.reset(token)
+
+
 class ConversationTests(unittest.TestCase):
     def test_secret_only_chat_is_masked_before_transcript_or_memory_and_skips_model(self):
         user = SimpleNamespace(id=uuid4())
@@ -85,8 +107,8 @@ class ConversationTests(unittest.TestCase):
             with patch.object(main, "append_message", return_value={}) as save, patch.object(
                 main, "reply",
             ) as model, patch.object(main, "chat_was_deleted", return_value=False), patch.object(
-                main, "remember_session_turn", new_callable=AsyncMock,
-            ) as session_store, patch.object(main, "enqueue_turn") as queue:
+                main, "enqueue_turn",
+            ) as queue:
                 response = TestClient(main.app).post("/api/chat", json={
                     "message": "My account password for the demo is ExampleOnly42!",
                     "session_id": session,
@@ -95,7 +117,6 @@ class ConversationTests(unittest.TestCase):
                 self.assertEqual(response.json()["user_message"], SECRET_PLACEHOLDER)
                 model.assert_not_called()
                 self.assertEqual(save.call_args_list[0].args[3], SECRET_PLACEHOLDER)
-                self.assertEqual(session_store.await_args.args[0], SECRET_PLACEHOLDER)
                 self.assertEqual(queue.call_args.args[4], SECRET_PLACEHOLDER)
         finally:
             main.app.dependency_overrides.pop(main.current_active_user)
@@ -239,14 +260,14 @@ class ConversationTests(unittest.TestCase):
         finally:
             main.app.dependency_overrides.pop(sources_router.current_active_user)
 
-    def test_chat_autosaves_transcript_and_scoped_session_turn(self):
+    def test_chat_autosaves_transcript_and_queues_scoped_session_turn(self):
         user = SimpleNamespace(id=uuid4())
         session = uuid4()
         main.app.dependency_overrides[main.current_active_user] = lambda: user
         try:
             with patch.object(main, "append_message", return_value={}) as append, patch.object(
                 main, "reply", return_value=("Answer", str(session)),
-            ) as reply, patch.object(main, "remember_session_turn", new_callable=AsyncMock) as remember, patch.object(
+            ) as reply, patch.object(
                 main, "enqueue_turn",
             ) as queue, patch.object(main, "chat_was_deleted", return_value=False):
                 response = TestClient(main.app).post("/api/chat", json={
@@ -255,7 +276,7 @@ class ConversationTests(unittest.TestCase):
                 })
                 self.assertEqual(response.status_code, 200)
                 self.assertTrue(response.json()["history_saved"])
-                self.assertTrue(response.json()["session_memory_saved"])
+                self.assertFalse(response.json()["session_memory_saved"])
                 question, answer = append.call_args_list
                 self.assertEqual(question.args[:4], (str(user.id), str(session), "user", "Question"))
                 self.assertEqual(question.kwargs["attachments"], ["notes.txt"])
@@ -264,8 +285,7 @@ class ConversationTests(unittest.TestCase):
                 self.assertIn("notes.txt", reply.call_args.args[0])
                 queued = queue.call_args.args
                 self.assertEqual(queued[:3], (question.args[4], str(user.id), str(session)))
-                self.assertEqual(queued[4:], ("Question", "Answer", True))
-                remember.assert_awaited_once_with("Question", "Answer", str(session), user, prompt_time=queued[3])
+                self.assertEqual(queued[4:], ("Question", "Answer", False))
                 self.assertTrue(response.json()["memory_update_queued"])
         finally:
             main.app.dependency_overrides.pop(main.current_active_user)
@@ -285,9 +305,7 @@ class ConversationTests(unittest.TestCase):
                 conversations, "get_s3_client", return_value=storage,
             ), patch.object(conversations, "get_bucket", return_value="test"), patch.object(
                 main, "chat_was_deleted", return_value=False,
-            ), patch.object(main, "remember_session_turn", new_callable=AsyncMock), patch.object(
-                main, "enqueue_turn",
-            ), patch.object(agent, "_make_agent", return_value=model) as create_agent:
+            ), patch.object(main, "enqueue_turn"), patch.object(agent, "_make_agent", return_value=model) as create_agent:
                 conversations.save_transcript(uid, session, [
                     {"role": "user", "text": "The project is Cedar."},
                     {"role": "assistant", "text": "Got it."},
@@ -365,23 +383,28 @@ class ConversationTests(unittest.TestCase):
         finally:
             main.app.dependency_overrides.pop(main.current_active_user)
 
-    def test_deleted_conversation_rejects_a_stale_chat_request(self):
+    def test_deleted_conversation_keeps_memory_and_rejects_stale_chat_requests(self):
         user = SimpleNamespace(id=uuid4())
         session_id = str(uuid4())
         main.app.dependency_overrides[main.current_active_user] = lambda: user
         try:
             with TemporaryDirectory() as temp, patch.object(automatic, "QUEUE_PATH", Path(temp) / "queue.db"), patch.object(
-                main, "load_conversation", return_value={"messages": []},
-            ), patch.object(main, "forget_conversation_memories", new_callable=AsyncMock, return_value=2) as forget, patch.object(
+                main, "forget_conversation_memories", new_callable=AsyncMock,
+            ) as forget, patch.object(
                 main, "forget_session", new_callable=AsyncMock,
-            ) as cache, patch.object(main, "delete_conversation", return_value=True):
+            ) as cache, patch.object(main, "rebuild_without_session", new_callable=AsyncMock) as rebuild, patch.object(
+                main, "delete_conversation", return_value=True,
+            ) as remove:
                 automatic.initialize_queue()
+                automatic.enqueue_turn(str(uuid4()), str(user.id), session_id, "2027-01-01T00:00:00+00:00", "Question", "Answer", False)
                 client = TestClient(main.app)
                 deleted = client.delete(f"/api/conversations/{session_id}?confirm=true")
                 self.assertEqual(deleted.status_code, 200)
-                self.assertEqual(deleted.json()["forgotten_memories"], 2)
-                forget.assert_awaited_once_with(user, session_id)
-                cache.assert_awaited_once_with(session_id, user)
+                remove.assert_called_once_with(str(user.id), session_id)
+                self.assertEqual(automatic.pending_jobs(str(user.id)), 0)
+                forget.assert_not_awaited()
+                cache.assert_not_awaited()
+                rebuild.assert_not_awaited()
                 stale = client.post("/api/chat", json={"session_id": session_id, "message": "Late message"})
                 self.assertEqual(stale.status_code, 404)
         finally:

@@ -59,6 +59,7 @@ export function DataSourcesView({
   const [syncError, setSyncError] = useState("");
   const uploadInput = useRef<HTMLInputElement>(null);
   const working = useRef(false);
+  const [deleting, setDeleting] = useState<Set<string>>(() => new Set());
   const lifetime = useRef<AbortController | null>(null);
   const onChangeRef = useRef(onChange);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
@@ -311,16 +312,42 @@ export function DataSourcesView({
     });
   }
 
-  function deleteDoc(doc: ProvenanceItem) {
-    if (!window.confirm(`Delete the original “${doc.filename}” from Library? Indexed content stays searchable.`)) return;
-    void run(async (signal) => {
-      const response = await fetch(`/api/sources/documents/${doc.document_id}?confirm=true`, {
-        method: "DELETE", credentials: "include", signal,
+  async function deleteDoc(doc: ProvenanceItem) {
+    if (deleting.has(doc.document_id) || !window.confirm(`Delete the original “${doc.filename}” from Library? Indexed content stays searchable.`)) return;
+    const accountSignal = lifetime.current?.signal;
+    if (!accountSignal || accountSignal.aborted) return;
+    const signal = AbortSignal.any([accountSignal, AbortSignal.timeout(30_000)]);
+    setDeleting((current) => new Set(current).add(doc.document_id));
+    setError("");
+    try {
+      const remove = () => fetch(`/api/sources/documents/${doc.document_id}?confirm=true`, {
+        method: "DELETE", credentials: "include", signal, headers: { "X-Source-Account": accountId },
       });
-      if (!response.ok) throw new Error("Could not delete the original.");
+      let response = await remove();
+      if (response.status === 401) {
+        const refreshed = await fetch("/api/auth/refresh", { method: "POST", credentials: "include", signal });
+        if (refreshed.ok) response = await remove();
+      }
+      if (accountSignal.aborted) return;
+      if (!response.ok && response.status !== 404) {
+        const { detail } = await response.json().catch(() => ({}));
+        throw new Error(typeof detail === "string" ? detail : "Could not delete the original.");
+      }
+      setProvenance((current) => current.filter((item) => item.document_id !== doc.document_id));
       setStatus(`Deleted “${doc.filename}”.`);
       notifyUpload();
-    });
+    } catch (reason) {
+      if (!accountSignal.aborted) {
+        setError(reason instanceof Error ? reason.message : "Could not delete the original.");
+        notifyUpload();
+      }
+    } finally {
+      if (!accountSignal.aborted) setDeleting((current) => {
+        const next = new Set(current);
+        next.delete(doc.document_id);
+        return next;
+      });
+    }
   }
 
   if (!visible) return null;
@@ -440,7 +467,9 @@ export function DataSourcesView({
                     <div className="small-meta">{item.cognee_processed === null ? "Stored · indexing status unknown"
                       : item.cognee_processed ? "Indexed" : "Stored · indexing pending"}</div>
                   </div>
-                  <button className="danger-btn small" type="button" disabled={busy} onClick={() => deleteDoc(item)}>Delete original</button>
+                  <button className="danger-btn small" type="button" disabled={deleting.has(item.document_id)} onClick={() => void deleteDoc(item)}>
+                    {deleting.has(item.document_id) ? "Deleting…" : "Delete original"}
+                  </button>
                 </li>
               ))}
             </ul>

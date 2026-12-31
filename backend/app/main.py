@@ -35,7 +35,7 @@ from app.memory.automatic import (
 from app.memory.conversation import forget_conversation_memories
 from app.memory.personalization import answer_sources, find_feedback_entry, learn_rating, personalization_lock, rebuild_without_session
 from app.memory.recaps import finish_session, invalidate_recap, process_session_recaps, seed_saved_recaps
-from app.memory.session import forget_session, remember_session_turn
+from app.memory.session import forget_session
 from app.routers import memory_router, sources_router
 from app.secret_masking import SECRET_PLACEHOLDER, mask_chat_secrets
 from app.storage.conversations import (
@@ -102,6 +102,7 @@ class ChatRequest(BaseModel):
     session_id: UUID | None = None
     attachments: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(default_factory=list, max_length=10)
     attachments_indexed: bool = False
+    library_document_ids: list[UUID] = Field(default_factory=list, max_length=10)
 
 
 class ChatResponse(BaseModel):
@@ -163,6 +164,18 @@ def chat_status() -> dict[str, bool]:
 async def chat(request: ChatRequest, user: CogneeUser = Depends(current_active_user)) -> ChatResponse:
     if not request.message.strip():
         raise HTTPException(status_code=422, detail="Enter a message before sending.")
+    if request.library_document_ids:
+        library_ids = list(dict.fromkeys(str(item) for item in request.library_document_ids))
+        if len(request.attachments) + len(library_ids) > 10:
+            raise HTTPException(status_code=422, detail="Attach up to 10 files per message.")
+        sources = {item["document_id"]: item for item in await sources_router.get_provenance(user)}
+        if any(item not in sources for item in library_ids):
+            raise HTTPException(status_code=404, detail="A selected Library file is no longer available.")
+        request = request.model_copy(update={
+            "attachments": [*request.attachments, *(sources[item]["filename"] for item in library_ids)],
+            "attachments_indexed": (not request.attachments or request.attachments_indexed)
+            and all(sources[item]["cognee_processed"] is True for item in library_ids),
+        })
     session_id = request.session_id or uuid4()
     async with _conversation_locks.setdefault((user.id, session_id), asyncio.Lock()):
         if request.session_id and await run_in_threadpool(chat_was_deleted, str(user.id), str(session_id)):
@@ -238,22 +251,16 @@ async def _reply_to_chat(
         except Exception:
             history_saved = False
             logger.exception("Could not save the assistant message to SeaweedFS")
-    session_memory_saved = False
-    try:
-        await remember_session_turn(user_message, answer, sid, user, prompt_time=prompt_time)
-        session_memory_saved = True
-    except Exception:
-        logger.exception("Could not write this turn to Cognee session memory")
     memory_update_queued = False
     try:
         await run_in_threadpool(
-            enqueue_turn, turn_id, uid, sid, prompt_time, user_message, answer, session_memory_saved,
+            enqueue_turn, turn_id, uid, sid, prompt_time, user_message, answer, False,
         )
         memory_update_queued = True
     except Exception:
         logger.exception("Could not queue automatic memory for turn %s", turn_id)
     return ChatResponse(
-        reply=answer, session_id=session_id, history_saved=history_saved, session_memory_saved=session_memory_saved,
+        reply=answer, session_id=session_id, history_saved=history_saved, session_memory_saved=False,
         memory_update_queued=memory_update_queued, turn_id=UUID(turn_id), can_rate=bool(sources and history_saved),
         user_message=user_message,
     )
@@ -282,7 +289,7 @@ async def rate_answer(
                 raise HTTPException(status_code=409, detail="You already rated this reply.")
             entry = await find_feedback_entry(user, sid, question, answer)
             if entry is None:
-                raise HTTPException(status_code=409, detail="This reply's session entry is unavailable or expired.")
+                raise HTTPException(status_code=409, detail="Session memory for this reply is unavailable. If you just received the reply, try again shortly.")
             if entry.feedback_score is not None and entry.feedback_score != request.score:
                 raise HTTPException(status_code=409, detail="You already rated this reply.")
             async with personalization_lock(uid):
@@ -351,24 +358,16 @@ async def remove_conversation(
     try:
         async with _conversation_locks.setdefault((user.id, session_id), asyncio.Lock()):
             uid, sid = str(user.id), str(session_id)
-            conversation = await run_in_threadpool(load_conversation, uid, sid)
-            if conversation is None:
+            if not await run_in_threadpool(delete_conversation, uid, sid):
                 raise HTTPException(status_code=404, detail="Conversation was not found.")
-            async with memory_job_lock(uid, sid):
-                await run_in_threadpool(mark_chat_deleted, uid, sid)
-                forgotten = await forget_conversation_memories(user, sid)
-                await forget_session(sid, user)
-                if any(message.get("memory_node_ids") for message in conversation["messages"]):
-                    async with personalization_lock(uid):
-                        await rebuild_without_session(user, sid)
-                await run_in_threadpool(delete_conversation, uid, sid)
-                clear_conversation(sid, uid)
+            await run_in_threadpool(mark_chat_deleted, uid, sid)
+            clear_conversation(sid, uid)
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Could not delete conversation and its memory")
-        raise HTTPException(status_code=503, detail="Could not finish deleting this chat and its memory. Try again.") from None
-    return {"status": "deleted", "session_id": str(session_id), "forgotten_memories": forgotten}
+        logger.exception("Could not delete conversation history")
+        raise HTTPException(status_code=503, detail="Could not finish deleting this chat. Try again.") from None
+    return {"status": "deleted", "session_id": str(session_id)}
 
 
 @app.post("/api/conversations/{session_id}/edit", tags=["conversations"])

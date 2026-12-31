@@ -24,7 +24,7 @@ sequenceDiagram
   API->>AWS: Generate reply through the Strands agent
   AWS-->>API: Return reply
   API->>S3: Append the assistant response
-  API->>Cognee: Record the completed turn in session memory
-  API-->>UI: Return reply and storage status
-  Note over API,Cognee: Background processing extracts useful permanent memory and updates the graph
+  API->>API: Queue memory work in SQLite
+  API-->>UI: Return reply and queue status
+  Note over API,Cognee: A background worker records the turn in session memory, extracts permanent memories, and queues graph updates
 ```
