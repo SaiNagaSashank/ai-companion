@@ -196,7 +196,7 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [documents, setDocuments] = useState<StoredDocument[]>([]);
   const [sidebarNotice, setSidebarNotice] = useState("");
-  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState<"browse" | "attach" | false>(false);
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
   const [chatMenu, setChatMenu] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<ConversationSummary | null>(null);
@@ -204,6 +204,8 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [activityLabel, setActivityLabel] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [pendingLibraryFiles, setPendingLibraryFiles] = useState<StoredDocument[]>([]);
+  const pendingAttachmentCount = pendingFiles.length + pendingLibraryFiles.length;
   const [activeView, setActiveView] = useState<AppView>("chat");
   const [overview, setOverview] = useState<MemoryOverview | null>(null);
   const [memoryError, setMemoryError] = useState("");
@@ -405,6 +407,7 @@ export default function App() {
       setSessionId(record.session_id);
       setMessages(record.messages);
       setPendingFiles([]);
+      setPendingLibraryFiles([]);
       setDraft("");
       const lastUser = editLatest ? record.messages.map((item) => item.role).lastIndexOf("user") : -1;
       setEditing(lastUser < 0 ? null : { index: lastUser, text: record.messages[lastUser].text });
@@ -444,7 +447,7 @@ export default function App() {
 
   async function deleteChat(conversation: ConversationSummary) {
     setChatMenu(null);
-    if (!window.confirm(`Delete “${conversation.title}” and the memories linked to it? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete “${conversation.title}” from chat history? Saved memories will be kept.`)) return;
     setLoadingConversationId(conversation.session_id);
     setSidebarNotice("");
     try {
@@ -456,7 +459,6 @@ export default function App() {
       }
       setConversations((current) => current.filter((item) => item.session_id !== conversation.session_id));
       if (sessionId === conversation.session_id) resetChat();
-      setMemoryRevision((value) => value + 1);
     } catch (reason) {
       setSidebarNotice(reason instanceof Error ? reason.message : "Could not delete this chat.");
     } finally {
@@ -516,9 +518,10 @@ export default function App() {
           merged.push(file);
         }
       }
-      if (merged.length > 10) {
+      const remainingSlots = 10 - pendingLibraryFiles.length;
+      if (merged.length > remainingSlots) {
         setSidebarNotice("You can attach up to 10 files at once.");
-        return merged.slice(0, 10);
+        return merged.slice(0, remainingSlots);
       }
       return merged;
     });
@@ -528,6 +531,14 @@ export default function App() {
 
   function removePendingFile(index: number) {
     setPendingFiles((current) => current.filter((_, itemIndex) => itemIndex !== index));
+  }
+
+  function toggleLibraryAttachment(file: StoredDocument) {
+    if (pendingLibraryFiles.some((item) => item.id === file.id)) {
+      setPendingLibraryFiles((current) => current.filter((item) => item.id !== file.id));
+    } else if (pendingAttachmentCount < 10) {
+      setPendingLibraryFiles((current) => [...current, file]);
+    }
   }
 
   function startNewConversation() {
@@ -542,6 +553,7 @@ export default function App() {
     setSessionId(null);
     setDraft("");
     setPendingFiles([]);
+    setPendingLibraryFiles([]);
     setEditing(null);
     setChatMenu(null);
     setSidebarNotice("");
@@ -557,6 +569,7 @@ export default function App() {
     setSessionId(null);
     setDraft("");
     setPendingFiles([]);
+    setPendingLibraryFiles([]);
     setOverview(null);
     setLibraryOpen(false);
     setEditing(null);
@@ -568,13 +581,16 @@ export default function App() {
   async function sendMessage(text: string) {
     const trimmed = maskChatSecrets(text.trim());
     const filesToSend = pendingFiles;
-    if ((!trimmed && filesToSend.length === 0) || sending || uploading || loadingConversationId || editing || !modelReady) return;
+    const libraryFilesToSend = pendingLibraryFiles;
+    if ((!trimmed && pendingAttachmentCount === 0) || sending || uploading || loadingConversationId || editing || !modelReady) return;
 
     const attachmentNames = filesToSend.map((file) => maskChatSecrets(file.name));
-    const displayText = trimmed || `Please review the attached file${filesToSend.length > 1 ? "s" : ""} and summarize what you find.`;
+    const visibleAttachmentNames = [...attachmentNames, ...libraryFilesToSend.map((file) => maskChatSecrets(file.filename))];
+    const displayText = trimmed || `Please review the attached file${pendingAttachmentCount > 1 ? "s" : ""} and summarize what you find.`;
 
     setDraft("");
     setPendingFiles([]);
+    setPendingLibraryFiles([]);
     setSending(true);
     setSidebarNotice("");
     setActivityLabel(
@@ -584,7 +600,7 @@ export default function App() {
     );
     setMessages((current) => [
       ...current,
-      { role: "user", text: displayText, attachments: attachmentNames.length ? attachmentNames : undefined },
+      { role: "user", text: displayText, attachments: visibleAttachmentNames.length ? visibleAttachmentNames : undefined },
     ]);
 
     let chatSubmitted = false;
@@ -650,7 +666,7 @@ export default function App() {
         activeSessionId = crypto.randomUUID();
         setSessionId(activeSessionId);
       }
-      setActivityLabel(filesToSend.length > 0 ? "Searching your files & thinking…" : "Thinking…");
+      setActivityLabel(pendingAttachmentCount > 0 ? "Searching your files & thinking…" : "Thinking…");
       const requestOptions: RequestInit = {
         method: "POST",
         credentials: "include",
@@ -658,6 +674,7 @@ export default function App() {
         body: JSON.stringify({
           message: displayText, session_id: activeSessionId, attachments: attachmentNames,
           attachments_indexed: attachmentsIndexed,
+          library_document_ids: libraryFilesToSend.map((file) => file.id),
         }),
       };
       chatSubmitted = true;
@@ -666,7 +683,7 @@ export default function App() {
         setActivityLabel("Refreshing session…");
         const refreshed = await fetch("/api/auth/refresh", { method: "POST", credentials: "include" });
         if (refreshed.ok) {
-          setActivityLabel(filesToSend.length > 0 ? "Searching your files & thinking…" : "Thinking…");
+          setActivityLabel(pendingAttachmentCount > 0 ? "Searching your files & thinking…" : "Thinking…");
           response = await fetch("/api/chat", requestOptions);
         }
       }
@@ -693,10 +710,7 @@ export default function App() {
       ]);
       const saveNotices: string[] = [];
       if (payload.history_saved === false) saveNotices.push("Conversation history is unavailable.");
-      if (payload.session_memory_saved === false) saveNotices.push(payload.memory_update_queued
-        ? "Session memory will retry automatically."
-        : "Could not save this turn to session memory.");
-      if (payload.memory_update_queued === false) saveNotices.push("Could not queue the permanent memory update.");
+      if (payload.memory_update_queued === false) saveNotices.push("Could not queue the session and permanent memory update.");
       if (saveNotices.length) setSidebarNotice(saveNotices.join(" "));
       void fetch("/api/conversations", { credentials: "include" })
         .then(async (historyResponse) => {
@@ -711,6 +725,7 @@ export default function App() {
         setMessages((current) => current.slice(0, -1));
         setDraft(trimmed);
         setPendingFiles(filesToSend);
+        setPendingLibraryFiles(libraryFilesToSend);
         setSidebarNotice(text);
       }
     } finally {
@@ -762,7 +777,7 @@ export default function App() {
           ))}
         </nav>
 
-        <button className="library-card" type="button" onClick={() => setLibraryOpen(true)}>
+        <button className="library-card" type="button" onClick={() => setLibraryOpen("browse")}>
           <span className="library-card-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M3.5 6.5h6l2 2h9v9.8a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V6.5Z" /><path d="M3.5 8.5h17" /></svg>
           </span>
@@ -860,6 +875,19 @@ export default function App() {
             currentSessionId={sessionId}
             conversations={conversations}
             onChange={() => setMemoryRevision((value) => value + 1)}
+            onDeleted={(id) => {
+              setOverview((current) => current && {
+                ...current,
+                recent: {
+                  ...current.recent,
+                  episodic: current.recent.episodic.filter((entry) => entry.id !== id),
+                  semantic: current.recent.semantic.filter((entry) => entry.id !== id),
+                  procedural: current.recent.procedural.filter((entry) => entry.id !== id),
+                  general: current.recent.general.filter((entry) => entry.id !== id),
+                },
+              });
+              setMemoryRevision((value) => value + 1);
+            }}
             onBack={() => setActiveView("chat")}
           />
         ) : activeView === "chat" && (
@@ -957,7 +985,7 @@ export default function App() {
             aria-label="Attach files to this message"
           />
           <form className="composer" onSubmit={submitMessage}>
-            {pendingFiles.length > 0 && (
+            {pendingAttachmentCount > 0 && (
               <div className="composer-attachments" aria-label="Attached files ready to send">
                 {pendingFiles.map((file, index) => (
                   <div className="attachment-chip" key={`${file.name}-${file.size}-${file.lastModified}`}>
@@ -976,6 +1004,17 @@ export default function App() {
                     </button>
                   </div>
                 ))}
+                {pendingLibraryFiles.map((file) => (
+                  <div className="attachment-chip" key={file.id}>
+                    <span className="attachment-chip-icon" aria-hidden="true">▤</span>
+                    <span className="attachment-chip-copy">
+                      <strong title={file.filename}>{file.filename}</strong>
+                      <small>Library · {formatFileSize(file.size)}</small>
+                    </span>
+                    <button type="button" className="attachment-remove"
+                      onClick={() => toggleLibraryAttachment(file)} aria-label={`Remove ${file.filename}`}>×</button>
+                  </div>
+                ))}
               </div>
             )}
             <div className="composer-row">
@@ -989,11 +1028,16 @@ export default function App() {
               >
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7.2 10.8 5.3-5.3a2.5 2.5 0 0 1 3.5 3.5l-7.6 7.6a4 4 0 0 1-5.7-5.7l7.7-7.7" /></svg>
               </button>
+              <button className="attach-button" type="button" onClick={() => setLibraryOpen("attach")}
+                disabled={uploading || sending || Boolean(loadingConversationId) || Boolean(editing)}
+                aria-label="Attach from Library" title="Attach from Library">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9.8a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V6.5Z" /><path d="M12 11v6m-3-3h6" /></svg>
+              </button>
               <textarea
                 ref={textareaRef}
                 aria-label="Message your companion"
                 placeholder={
-                  pendingFiles.length > 0
+                  pendingAttachmentCount > 0
                     ? "Ask a question about the attached file(s)…"
                     : modelReady
                       ? "Write what’s on your mind…"
@@ -1009,7 +1053,7 @@ export default function App() {
               <button
                 type="submit"
                 className="send-button"
-                disabled={(!draft.trim() && pendingFiles.length === 0) || !modelReady || sending || uploading || Boolean(loadingConversationId) || Boolean(editing)}
+                disabled={(!draft.trim() && pendingAttachmentCount === 0) || !modelReady || sending || uploading || Boolean(loadingConversationId) || Boolean(editing)}
                 aria-label="Send message"
               >
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15V5m-4 4 4-4 4 4" /></svg>
@@ -1038,7 +1082,9 @@ export default function App() {
               <div><p className="welcome-kicker">YOUR PRIVATE SPACE</p><h2 id="library-title">Library</h2></div>
               <button className="library-close" type="button" onClick={() => setLibraryOpen(false)} aria-label="Close library">×</button>
             </header>
-            <p className="library-description">Files you add from a conversation are kept here in your private object store.</p>
+            <p className="library-description">{libraryOpen === "attach"
+              ? "Select saved files to attach to this message. Chat can search files that have been indexed."
+              : "Files you add from Chat or Data Sources are kept here."}</p>
             <div className="library-panel-list">
               {documents.length === 0 ? (
                 <div className="library-empty"><span aria-hidden="true">▱</span><p>No files yet</p><small>Use the paperclip beside the message box to add a document.</small></div>
@@ -1046,10 +1092,20 @@ export default function App() {
                 <div className="library-file" key={document.id}>
                   <span className="library-file-icon" aria-hidden="true">▤</span>
                   <span className="library-file-copy"><strong title={document.filename}>{document.filename}</strong><small>{formatFileSize(document.size)}</small></span>
+                  {libraryOpen === "attach" && (
+                    <button type="button" className="secondary-btn small"
+                      aria-pressed={pendingLibraryFiles.some((item) => item.id === document.id)}
+                      disabled={pendingAttachmentCount >= 10 && !pendingLibraryFiles.some((item) => item.id === document.id)}
+                      onClick={() => toggleLibraryAttachment(document)}>
+                      {pendingLibraryFiles.some((item) => item.id === document.id) ? "Attached" : "Attach"}
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
-            <p className="library-panel-footnote">MD · PDF · CSV · DOCX · Excel · TXT</p>
+            {libraryOpen === "attach"
+              ? <button className="secondary-btn" type="button" onClick={() => setLibraryOpen(false)}>Done</button>
+              : <p className="library-panel-footnote">MD · PDF · CSV · DOCX · Excel · TXT</p>}
           </section>
         </div>
       )}

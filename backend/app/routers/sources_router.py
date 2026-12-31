@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 current_active_user = get_fastapi_users().current_user(active=True)
 _user_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_index_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 async def ingest_uploads(
@@ -47,29 +48,30 @@ async def ingest_uploads(
             await file.close()
 
     uid = str(user.id)
-    async with _user_locks.setdefault(uid, asyncio.Lock()):
+    async with _index_locks.setdefault(uid, asyncio.Lock()):
         stored = []
         skipped = 0
         pending: dict[str, tuple[str, bytes]] = {}
         try:
-            for filename, content in payloads:
-                existing = None
-                if deduplicate:
-                    digest = await run_in_threadpool(compute_sha256, content)
-                    existing = await run_in_threadpool(find_by_hash, uid, digest, MEMORY_DATASET)
-                if existing is not None:
-                    skipped += 1
-                    if not existing.get("cognee_processed"):
-                        pending[existing["document_id"]] = (existing["filename"], content)
-                    continue
-                saved = await run_in_threadpool(store_document, uid, filename, content)
-                await run_in_threadpool(
-                    record_provenance, uid, document_id=saved["id"], filename=filename,
-                    sha256=saved["sha256"], object_key=saved["object_key"], dataset=MEMORY_DATASET,
-                    size=saved["size"], source_type=source_type,
-                )
-                stored.append(saved)
-                pending[saved["id"]] = (filename, content)
+            async with _user_locks.setdefault(uid, asyncio.Lock()):
+                for filename, content in payloads:
+                    existing = None
+                    if deduplicate:
+                        digest = await run_in_threadpool(compute_sha256, content)
+                        existing = await run_in_threadpool(find_by_hash, uid, digest, MEMORY_DATASET)
+                    if existing is not None:
+                        skipped += 1
+                        if not existing.get("cognee_processed"):
+                            pending[existing["document_id"]] = (existing["filename"], content)
+                        continue
+                    saved = await run_in_threadpool(store_document, uid, filename, content)
+                    await run_in_threadpool(
+                        record_provenance, uid, document_id=saved["id"], filename=filename,
+                        sha256=saved["sha256"], object_key=saved["object_key"], dataset=MEMORY_DATASET,
+                        size=saved["size"], source_type=source_type,
+                    )
+                    stored.append(saved)
+                    pending[saved["id"]] = (filename, content)
         except Exception:
             logger.exception("Could not store uploaded documents")
             raise HTTPException(status_code=503, detail="Could not store all files. Check SeaweedFS and retry.") from None
@@ -145,13 +147,20 @@ async def get_provenance(user: CogneeUser = Depends(current_active_user)) -> lis
 @router.delete("/documents/{document_id}")
 async def remove_document(
     document_id: UUID, confirm: bool = Query(default=False), user: CogneeUser = Depends(current_active_user),
+    x_source_account: UUID | None = Header(default=None),
 ) -> dict[str, Any]:
+    if x_source_account is not None and x_source_account != user.id:
+        raise HTTPException(status_code=403, detail="The signed-in account changed. Reopen Companion to delete files.")
     if not confirm:
         raise HTTPException(status_code=400, detail="Pass confirm=true to delete this document from SeaweedFS.")
     uid = str(user.id)
-    async with _user_locks.setdefault(uid, asyncio.Lock()):
-        deleted = await run_in_threadpool(delete_document, uid, str(document_id))
-        await run_in_threadpool(remove_provenance, uid, str(document_id))
+    try:
+        async with _user_locks.setdefault(uid, asyncio.Lock()):
+            deleted = await run_in_threadpool(delete_document, uid, str(document_id))
+            await run_in_threadpool(remove_provenance, uid, str(document_id))
+    except Exception:
+        logger.exception("Could not delete uploaded original")
+        raise HTTPException(status_code=503, detail="Could not delete the original. Check SeaweedFS and retry.") from None
     if not deleted:
         raise HTTPException(status_code=404, detail="Document not found in SeaweedFS.")
     return {"status": "deleted", "document_id": str(document_id)}

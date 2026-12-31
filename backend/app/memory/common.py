@@ -7,12 +7,18 @@ labels in the stored text distinguish episodic, semantic, and procedural data.
 
 import json
 import asyncio
+import logging
 from typing import Any
 from uuid import UUID
 
 import cognee
+from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.modules.data.methods import create_authorized_dataset
+from cognee.modules.data.models import Data, Dataset
 from cognee.modules.users.models import User
+from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 from app.secret_masking import mask_chat_secrets
 
@@ -31,6 +37,7 @@ MEMORY_PREFIXES = {
     "general": "General memory: ",
 }
 _dataset_lock = asyncio.Lock()
+logger = logging.getLogger(__name__)
 
 
 async def ensure_memory_dataset(dataset_name: str, user: User) -> None:
@@ -94,13 +101,39 @@ async def recall_permanent(
 
 
 async def forget_permanent(data_id: str, dataset_name: str, user: User) -> dict[str, Any]:
-    await ensure_memory_dataset(dataset_name, user)
-    return await cognee.forget(
-        data_id=UUID(data_id),
-        dataset=dataset_name,
+    from app.memory.automatic import queue_graph_improvement
+
+    item_id = UUID(data_id)
+    async with get_relational_engine().get_async_session() as db:
+        item = await db.scalar(
+            select(Data).join(Dataset, Data.dataset_id == Dataset.id).where(
+                Data.id == item_id, Data.owner_id == user.id,
+                Dataset.name == dataset_name, Dataset.owner_id == user.id,
+            )
+        )
+    if item is None:
+        return {"status": "not_found"}
+    label = item.label or ""
+    if label not in {MEMORY_LABEL_PREFIX + category for category in MEMORY_PREFIXES}:
+        if label == "companion-source" or item.original_extension not in (None, "txt", ".txt"):
+            return {"status": "not_found"}
+        # Older memories stored the category in the text rather than the label.
+        async with open_data_file(item.raw_data_location) as file:
+            prefix = file.read(max(map(len, MEMORY_PREFIXES.values()))).decode("utf-8", errors="replace")
+        if not prefix.startswith(tuple(MEMORY_PREFIXES.values())):
+            return {"status": "not_found"}
+    result = await cognee.forget(
+        data_id=item_id,
+        dataset_id=item.dataset_id,
         reason="user_request",
         user=user,
     )
+    if result["status"] != "not_found":
+        try:
+            await run_in_threadpool(queue_graph_improvement, str(user.id))
+        except Exception:
+            logger.exception("Could not queue graph improvement after deleting a memory")
+    return result
 
 
 async def improve_permanent(dataset_name: str, user: User, session_ids: list[str] | None = None) -> Any:

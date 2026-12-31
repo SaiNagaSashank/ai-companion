@@ -50,43 +50,64 @@ function TokenCard({ label, count, context, featured = false }: {
   );
 }
 
-export function MemoryExplorer({ overview, loadError, currentTokens, currentSessionId, conversations, onChange, onBack }: {
+export function MemoryExplorer({ overview, loadError, currentTokens, currentSessionId, conversations, onChange, onDeleted, onBack }: {
   overview: MemoryOverview | null;
   loadError: string;
   currentTokens: number | null;
   currentSessionId: string | null;
   conversations: { session_id: string; title: string }[];
   onChange: () => void;
+  onDeleted: (id: string) => void;
   onBack: () => void;
 }) {
   const [filter, setFilter] = useState<Category | "all">("all");
-  const [busy, setBusy] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set());
   const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const titles = new Map(conversations.map((conversation) => [conversation.session_id, conversation.title]));
   const selected = categories.find((category) => category.id === filter);
   const sessions = overview?.sessions ?? [];
+  const visibleMemories = (category: Exclude<Category, "session">) =>
+    (overview?.recent[category] ?? []).filter((entry) => !deletingIds.has(entry.id));
   const entries = overview ? categories
     .filter((category) => filter === "all" || category.id === filter)
     .flatMap<ActivityItem>((category) => category.id === "session"
       ? sessions.map((session) => ({
         category, entry: { id: session.session_id, created_at: session.created_at, text: "", session_id: session.session_id }, session,
       }))
-      : overview.recent[category.id].map((entry) => ({ category, entry })))
+      : visibleMemories(category.id).map((entry) => ({ category, entry })))
     .sort((a, b) => (Date.parse(b.entry.created_at ?? "") || 0) - (Date.parse(a.entry.created_at ?? "") || 0)) : [];
 
   async function forgetMemory(id: string) {
-    if (busy || !window.confirm("Delete this permanent memory?")) return;
-    setBusy(true);
+    if (deletingIds.has(id) || !window.confirm("Delete this permanent memory?")) return;
+    setDeletingIds((current) => new Set(current).add(id));
     setFeedback(null);
     try {
-      const response = await fetch(`/api/memory/${id}?confirm=true`, { method: "DELETE", credentials: "include" });
-      if (!response.ok) throw new Error("Could not delete this memory.");
+      const signal = AbortSignal.timeout(60_000);
+      const remove = () => fetch(`/api/memory/${id}?confirm=true`, {
+        method: "DELETE", credentials: "include", signal,
+      });
+      let response = await remove();
+      if (response.status === 401) {
+        const refreshed = await fetch("/api/auth/refresh", { method: "POST", credentials: "include", signal });
+        if (refreshed.ok) response = await remove();
+      }
+      if (!response.ok && response.status !== 404) throw new Error("Could not delete this memory.");
+      onDeleted(id);
       setFeedback({ message: "Memory deleted.", error: false });
-      onChange();
     } catch (reason) {
-      setFeedback({ message: reason instanceof Error ? reason.message : "Could not delete this memory.", error: true });
+      const timedOut = reason instanceof DOMException && reason.name === "TimeoutError";
+      if (timedOut) onChange();
+      setFeedback({
+        message: timedOut ? "Deletion is taking longer than expected. Refreshing memory to check its status."
+          : "Could not delete this memory. Try again.",
+        error: true,
+      });
     } finally {
-      setBusy(false);
+      setDeletingIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
     }
   }
 
@@ -115,6 +136,9 @@ export function MemoryExplorer({ overview, loadError, currentTokens, currentSess
         <p className="memory-estimate">Token counts are estimates.</p>
 
         {loadError && <div className="panel-banner error" role="alert">{loadError} <button className="secondary-btn small" type="button" onClick={onChange}>Retry</button></div>}
+        {deletingIds.size > 0 && <p className="memory-notice" role="status">
+          {deletingIds.size === 1 ? "Deleting 1 memory…" : `Deleting ${deletingIds.size} memories…`}
+        </p>}
         {feedback && <div className={`panel-banner ${feedback.error ? "error" : "success"}`} role={feedback.error ? "alert" : "status"}>{feedback.message}</div>}
         {overview?.incomplete && <p className="memory-notice">Some stored memories could not be read. The totals may be incomplete.</p>}
 
@@ -127,8 +151,8 @@ export function MemoryExplorer({ overview, loadError, currentTokens, currentSess
               <button key={id} type="button" className="memory-filter" aria-pressed={filter === id} onClick={() => setFilter(id)} data-category={id}>
                 <span className="memory-dot" aria-hidden="true" />
                 <span><strong>{label}</strong><small>{description}</small></span>
-                {overview && <span className="memory-filter-count" aria-label={`${id === "session" ? sessions.length : overview.recent[id].length} recent ${id === "session" ? "sessions" : "entries"}`}>
-                  {id === "session" ? sessions.length : overview.recent[id].length}
+                {overview && <span className="memory-filter-count" aria-label={`${id === "session" ? sessions.length : visibleMemories(id).length} recent ${id === "session" ? "sessions" : "entries"}`}>
+                  {id === "session" ? sessions.length : visibleMemories(id).length}
                 </span>}
               </button>
             ))}
@@ -168,7 +192,7 @@ export function MemoryExplorer({ overview, loadError, currentTokens, currentSess
                         {entry.answer && <p className="memory-answer">{entry.answer}</p>}
                       </div>
                       {category.id !== "session" && (
-                        <button className="memory-delete" disabled={busy} type="button" onClick={() => void forgetMemory(entry.id)}>Delete</button>
+                        <button className="memory-delete" type="button" onClick={() => void forgetMemory(entry.id)}>Delete</button>
                       )}
                     </div>}
                   </li>

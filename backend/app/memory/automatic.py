@@ -153,6 +153,7 @@ def discard_session_jobs(user_id: str, session_id: str, turn_ids: set[str] | Non
 def mark_chat_deleted(user_id: str, session_id: str) -> None:
     with closing(_connect()) as db, db:
         db.execute("INSERT OR IGNORE INTO deleted_chat_sessions VALUES (?, ?)", (user_id, session_id))
+        db.execute("DELETE FROM memory_jobs WHERE user_id = ? AND session_id = ?", (user_id, session_id))
         db.execute("DELETE FROM session_recaps WHERE user_id = ? AND session_id = ?", (user_id, session_id))
 
 
